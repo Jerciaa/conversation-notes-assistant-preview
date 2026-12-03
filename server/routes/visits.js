@@ -387,7 +387,7 @@ router.post("/:id/process-audio", upload.single("audio"), async (req, res) => {
 
     transcript = transcript
       .replace(/\bSpeaker\s*0\b/gi, "Provider")
-      .replace(/\bSpeaker\s*1\b/gi, "Provider")
+      .replace(/\bSpeaker\s*1\b/gi, "Patient")
       .replace(/\bSpeaker\s*2\b/gi, "Patient");
 
     const generated = await generateGroundedSoapNote({

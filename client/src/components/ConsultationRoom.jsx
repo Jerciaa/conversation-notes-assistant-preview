@@ -9,7 +9,19 @@ const VISIT_TYPES = [
 ];
 
 const ICE_SERVERS = {
-  iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+  iceServers: [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+    {
+      urls: [
+        "turn:openrelay.metered.ca:80",
+        "turn:openrelay.metered.ca:443",
+        "turns:openrelay.metered.ca:443?transport=tcp"
+      ],
+      username: "openrelayproject",
+      credential: "openrelayproject"
+    }
+  ],
 };
 
 function formatAvailabilityLabel(status) {
@@ -277,7 +289,7 @@ export default function ConsultationRoom({ token }) {
         `/api/visits/${activeVisit._id}/call/start`,
         {
           method: "POST",
-          body: JSON.stringify({ offer: pc.localDescription }),
+          body: JSON.stringify({ offer: pc.localDescription ? { type: pc.localDescription.type, sdp: pc.localDescription.sdp } : null }),
         },
         token
       );
