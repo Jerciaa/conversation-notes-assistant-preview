@@ -4,32 +4,64 @@ import ConsultationRoom from "./components/ConsultationRoom";
 import AuditAndAnalytics from "./components/AuditAndAnalytics";
 import PatientPortal from "./components/PatientPortal";
 
+const SESSION_TOKEN_KEY = "cna_tab_token";
+const SESSION_ROLE_KEY = "cna_tab_role";
+const SESSION_USER_KEY = "cna_tab_user";
+
+function readInitialSession() {
+  try {
+    const savedToken = sessionStorage.getItem(SESSION_TOKEN_KEY) || "";
+    const savedRole = sessionStorage.getItem(SESSION_ROLE_KEY) || "provider";
+    const rawUser = sessionStorage.getItem(SESSION_USER_KEY);
+    const savedUser = rawUser ? JSON.parse(rawUser) : null;
+    return { token: savedToken, role: savedRole, user: savedUser };
+  } catch {
+    return { token: "", role: "provider", user: null };
+  }
+}
+
 export default function App() {
-  const [token, setToken] = useState("");
-  const [role, setRole] = useState("provider");
-  const [user, setUser] = useState(null);
+  const initial = readInitialSession();
+  const [token, setToken] = useState(initial.token);
+  const [role, setRole] = useState(initial.role);
+  const [user, setUser] = useState(initial.user);
   const [activeTab, setActiveTab] = useState("consult");
 
   useEffect(() => {
-    localStorage.removeItem("cna_token");
-    localStorage.removeItem("cna_role");
-    localStorage.removeItem("cna_user");
-    localStorage.removeItem("cna_provider");
+    try {
+      localStorage.removeItem("cna_token");
+      localStorage.removeItem("cna_role");
+      localStorage.removeItem("cna_user");
+      localStorage.removeItem("cna_provider");
+    } catch {}
   }, []);
 
   function handleLogin(newToken, userRole, userProfile) {
+    let resolvedRole = "provider";
+    let resolvedUser = null;
+
     if (typeof userRole === "object" && userRole !== null) {
-      setToken(newToken);
-      setUser(userRole);
-      setRole(userRole.patientCode ? "patient" : "provider");
-      return;
+      resolvedUser = userRole;
+      resolvedRole = userRole.patientCode ? "patient" : "provider";
+    } else {
+      resolvedUser = userProfile || null;
+      resolvedRole =
+        userRole === "patient" || resolvedUser?.patientCode ? "patient" : "provider";
     }
 
-    const resolvedRole =
-      userRole === "patient" || userProfile?.patientCode ? "patient" : "provider";
     setToken(newToken);
     setRole(resolvedRole);
-    setUser(userProfile || null);
+    setUser(resolvedUser);
+
+    try {
+      sessionStorage.setItem(SESSION_TOKEN_KEY, newToken);
+      sessionStorage.setItem(SESSION_ROLE_KEY, resolvedRole);
+      if (resolvedUser) {
+        sessionStorage.setItem(SESSION_USER_KEY, JSON.stringify(resolvedUser));
+      } else {
+        sessionStorage.removeItem(SESSION_USER_KEY);
+      }
+    } catch {}
   }
 
   function handleLogout() {
@@ -37,6 +69,12 @@ export default function App() {
     setRole("provider");
     setUser(null);
     setActiveTab("consult");
+
+    try {
+      sessionStorage.removeItem(SESSION_TOKEN_KEY);
+      sessionStorage.removeItem(SESSION_ROLE_KEY);
+      sessionStorage.removeItem(SESSION_USER_KEY);
+    } catch {}
   }
 
   if (!token) {

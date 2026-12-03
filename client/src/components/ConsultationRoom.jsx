@@ -38,6 +38,34 @@ function formatDateTime(value) {
   });
 }
 
+function formatShortTime(value) {
+  if (!value) return "";
+  return new Date(value).toLocaleTimeString("en-IN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function getLatestNextConsultation(visitsList, patientId) {
+  if (!patientId) return null;
+  const match = visitsList.find((v) => {
+    const vPatientId = v.patientId?._id || v.patientId;
+    const appt = (v.nextAppointment || "").trim();
+    return (
+      String(vPatientId) === String(patientId) &&
+      appt &&
+      appt !== "No follow-up appointment scheduled yet"
+    );
+  });
+  if (!match) return null;
+  return {
+    nextAppointment: match.nextAppointment.trim(),
+    visitType: match.visitType,
+    recordedAt: match.updatedAt || match.createdAt,
+  };
+}
+
 export default function ConsultationRoom({ token }) {
   const [patients, setPatients] = useState([]);
   const [visits, setVisits] = useState([]);
@@ -49,8 +77,15 @@ export default function ConsultationRoom({ token }) {
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [callConnected, setCallConnected] = useState(false);
   const [processing, setProcessing] = useState(false);
+  const [startingCall, setStartingCall] = useState(false);
+  const [savingManualFollowup, setSavingManualFollowup] = useState(false);
   const [statusMessage, setStatusMessage] = useState("");
   const [error, setError] = useState("");
+  const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
+
+  const [showLiveSubtitles, setShowLiveSubtitles] = useState(true);
+  const [interimSubtitle, setInterimSubtitle] = useState("");
+  const [speechSupported, setSpeechSupported] = useState(true);
 
   const [soapForm, setSoapForm] = useState({
     subjective: "",
@@ -61,10 +96,16 @@ export default function ConsultationRoom({ token }) {
     nextAppointment: "",
   });
 
+  const [manualFollowupForm, setManualFollowupForm] = useState({
+    nextConsultationDate: "",
+    overview: "",
+  });
+
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
   const timerRef = useRef(null);
   const fileInputRef = useRef(null);
+  const discardOnStopRef = useRef(false);
 
   const peerRef = useRef(null);
   const localStreamRef = useRef(null);
@@ -76,15 +117,18 @@ export default function ConsultationRoom({ token }) {
   const answerAppliedRef = useRef(false);
   const appliedPatientIceCountRef = useRef(0);
   const autoCaptureStartedRef = useRef(false);
+  const recognitionRef = useRef(null);
+  const captionsEndRef = useRef(null);
 
   useEffect(() => {
     loadInitialData(false);
     const interval = setInterval(() => {
       loadInitialData(true);
-    }, 2500);
+    }, 1500);
     return () => {
       clearInterval(interval);
       if (timerRef.current) clearInterval(timerRef.current);
+      stopLiveSubtitleRecognition();
       cleanupCallResources();
     };
   }, [token]);
@@ -108,6 +152,101 @@ export default function ConsultationRoom({ token }) {
   }
 
   const activeVisit = visits.find((v) => v._id === activeVisitId) || null;
+  const ongoingCallVisit =
+    visits.find((v) => v.status === "CALL_RINGING" || v.status === "IN_CALL") || null;
+  const hasAnyActiveCall = Boolean(ongoingCallVisit || isRecording || startingCall);
+  const hasOtherActiveCall = Boolean(
+    ongoingCallVisit && activeVisit && ongoingCallVisit._id !== activeVisit._id
+  );
+
+  function stopLiveSubtitleRecognition() {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.onend = null;
+        recognitionRef.current.stop();
+      } catch {}
+      recognitionRef.current = null;
+    }
+    setInterimSubtitle("");
+  }
+
+  useEffect(() => {
+    const canRunSubtitles =
+      Boolean(activeVisit) &&
+      activeVisit.status === "IN_CALL" &&
+      activeVisit.consentStatus === "GRANTED" &&
+      showLiveSubtitles;
+
+    if (!canRunSubtitles) {
+      stopLiveSubtitleRecognition();
+      return;
+    }
+
+    const SpeechRecognition =
+      window.SpeechRecognition || window.webkitSpeechRecognition;
+
+    if (!SpeechRecognition) {
+      setSpeechSupported(false);
+      return;
+    }
+
+    setSpeechSupported(true);
+    const recognition = new SpeechRecognition();
+    recognition.lang = "en-IN";
+    recognition.continuous = true;
+    recognition.interimResults = true;
+
+    recognition.onresult = (event) => {
+      let interim = "";
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const result = event.results[i];
+        const spokenText = (result[0]?.transcript || "").trim();
+        if (!spokenText) continue;
+
+        if (result.isFinal) {
+          setInterimSubtitle("");
+          apiRequest(
+            `/api/visits/${activeVisit._id}/captions`,
+            {
+              method: "POST",
+              body: JSON.stringify({ text: spokenText }),
+            },
+            token
+          ).catch(() => {});
+        } else {
+          interim += (interim ? " " : "") + spokenText;
+        }
+      }
+      setInterimSubtitle(interim);
+    };
+
+    recognition.onerror = () => {};
+
+    recognition.onend = () => {
+      if (recognitionRef.current === recognition) {
+        try {
+          recognition.start();
+        } catch {}
+      }
+    };
+
+    recognitionRef.current = recognition;
+    try {
+      recognition.start();
+    } catch {}
+
+    return () => {
+      if (recognitionRef.current === recognition) {
+        stopLiveSubtitleRecognition();
+      }
+    };
+  }, [activeVisit?._id, activeVisit?.status, activeVisit?.consentStatus, showLiveSubtitles, token]);
+
+  useEffect(() => {
+    if (showLiveSubtitles && captionsEndRef.current) {
+      captionsEndRef.current.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [activeVisit?.liveCaptions?.length, interimSubtitle, showLiveSubtitles]);
 
   function attachRemoteStreamToMixer(stream) {
     if (!stream || remoteConnectedToMixerRef.current) return;
@@ -122,6 +261,22 @@ export default function ConsultationRoom({ token }) {
     }
   }
 
+  function discardRecordingWithoutProcessing() {
+    audioChunksRef.current = [];
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    setRecordingSeconds(0);
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      discardOnStopRef.current = true;
+      mediaRecorderRef.current.stop();
+    }
+    mediaRecorderRef.current = null;
+    setIsRecording(false);
+    autoCaptureStartedRef.current = false;
+  }
+
   useEffect(() => {
     if (!activeVisit) return;
 
@@ -129,6 +284,49 @@ export default function ConsultationRoom({ token }) {
       cleanupCallResources();
       setStatusMessage("Call ended. Patient consent remains active.");
       return;
+    }
+
+    if (
+      activeVisit.status === "CONSENT_REQUIRED" &&
+      activeVisit.consentStatus !== "GRANTED" &&
+      peerRef.current
+    ) {
+      discardRecordingWithoutProcessing();
+      cleanupCallResources();
+      setStatusMessage(
+        "Call ended without recording consent. You can enter a Next Consultation Date and Small Overview below."
+      );
+      return;
+    }
+
+    if (activeVisit.status === "IN_CALL" && activeVisit.consentStatus === "WITHDRAWN") {
+      stopLiveSubtitleRecognition();
+      if (isRecording || autoCaptureStartedRef.current) {
+        discardRecordingWithoutProcessing();
+        setSoapForm({
+          subjective: "",
+          objective: "",
+          assessment: "",
+          plan: "",
+          patientSummary: "",
+          nextAppointment: "",
+        });
+        setHasUnsavedEdits(false);
+        setStatusMessage(
+          "Patient withdrew consent mid-call. All prior observed notes and audio buffers were purged while the voice call continues. Waiting if patient re-consents..."
+        );
+      }
+      return;
+    }
+
+    if (
+      activeVisit.status === "IN_CALL" &&
+      activeVisit.consentStatus === "GRANTED" &&
+      !autoCaptureStartedRef.current &&
+      !isRecording
+    ) {
+      autoCaptureStartedRef.current = true;
+      startMixedCallRecording();
     }
 
     if (!peerRef.current) return;
@@ -142,7 +340,7 @@ export default function ConsultationRoom({ token }) {
         try {
           await pc.setRemoteDescription(new RTCSessionDescription(activeVisit.webrtcAnswer));
           setCallConnected(true);
-          setStatusMessage("Live voice call connected! Recording Provider & Patient voices.");
+          setStatusMessage("Live voice call connected! Recording Doctor & Patient voices.");
         } catch (err) {
           console.error("Failed to set remote answer:", err);
         }
@@ -159,22 +357,13 @@ export default function ConsultationRoom({ token }) {
         }
         appliedPatientIceCountRef.current = candidates.length;
       }
-
-      if (
-        activeVisit.status === "IN_CALL" &&
-        activeVisit.consentStatus === "GRANTED" &&
-        !autoCaptureStartedRef.current &&
-        !isRecording
-      ) {
-        autoCaptureStartedRef.current = true;
-        startMixedCallRecording();
-      }
     }
 
     syncWebRTC();
   }, [activeVisit]);
 
   function cleanupCallResources() {
+    stopLiveSubtitleRecognition();
     if (peerRef.current) {
       peerRef.current.close();
       peerRef.current = null;
@@ -200,6 +389,11 @@ export default function ConsultationRoom({ token }) {
     setActiveVisitId(visit?._id || "");
     setError("");
     setStatusMessage("");
+    setHasUnsavedEdits(false);
+    setManualFollowupForm({
+      nextConsultationDate: visit?.nextAppointment || "",
+      overview: visit?.patientSummary || "",
+    });
     if (visit?.soapFinal || visit?.soapDraft) {
       const src = visit.soapFinal?.subjective ? visit.soapFinal : visit.soapDraft;
       setSoapForm({
@@ -220,6 +414,11 @@ export default function ConsultationRoom({ token }) {
         nextAppointment: "",
       });
     }
+  }
+
+  function handleSoapFieldChange(field, value) {
+    setSoapForm((prev) => ({ ...prev, [field]: value }));
+    setHasUnsavedEdits(true);
   }
 
   async function handleCreateVisit(e) {
@@ -244,8 +443,9 @@ export default function ConsultationRoom({ token }) {
   }
 
   async function handleStartCall() {
-    if (!activeVisit) return;
+    if (!activeVisit || hasAnyActiveCall) return;
     setError("");
+    setStartingCall(true);
     setStatusMessage("Requesting microphone access and ringing patient portal...");
     try {
       cleanupCallResources();
@@ -289,7 +489,11 @@ export default function ConsultationRoom({ token }) {
         `/api/visits/${activeVisit._id}/call/start`,
         {
           method: "POST",
-          body: JSON.stringify({ offer: pc.localDescription ? { type: pc.localDescription.type, sdp: pc.localDescription.sdp } : null }),
+          body: JSON.stringify({
+            offer: pc.localDescription
+              ? { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
+              : null,
+          }),
         },
         token
       );
@@ -298,6 +502,8 @@ export default function ConsultationRoom({ token }) {
     } catch (err) {
       cleanupCallResources();
       setError("Could not start call: " + err.message);
+    } finally {
+      setStartingCall(false);
     }
   }
 
@@ -306,6 +512,7 @@ export default function ConsultationRoom({ token }) {
     setError("");
     try {
       if (mediaRecorderRef.current && isRecording) {
+        discardOnStopRef.current = false;
         mediaRecorderRef.current.stop();
         setIsRecording(false);
         if (timerRef.current) clearInterval(timerRef.current);
@@ -317,15 +524,51 @@ export default function ConsultationRoom({ token }) {
           token
         );
         updateVisitInState(data.visit);
-        setStatusMessage("Call cut. Patient consent remains granted so you can resume or recall anytime.");
+        if (data.visit?.consentStatus !== "GRANTED") {
+          setStatusMessage(
+            "Call ended without recording consent. Enter the Next Consultation Date and a Small Overview below."
+          );
+        } else {
+          setStatusMessage(
+            "Call cut. Patient consent remains granted so you can resume or recall anytime."
+          );
+        }
       }
     } catch (err) {
       setError(err.message);
     }
   }
 
-  async function handleGrantConsent() {
+  async function handleSaveManualFollowup(e) {
+    e.preventDefault();
     if (!activeVisit) return;
+    setError("");
+    setSavingManualFollowup(true);
+    try {
+      const data = await apiRequest(
+        `/api/visits/${activeVisit._id}/manual-followup`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            nextAppointment: manualFollowupForm.nextConsultationDate,
+            patientSummary: manualFollowupForm.overview,
+          }),
+        },
+        token
+      );
+      updateVisitInState(data.visit);
+      setStatusMessage(
+        "Next consultation date and overview saved and sent to the Patient Portal (zero audio/SOAP stored)."
+      );
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSavingManualFollowup(false);
+    }
+  }
+
+  async function handleGrantConsent() {
+    if (!activeVisit || hasOtherActiveCall) return;
     setError("");
     try {
       const data = await apiRequest(
@@ -349,6 +592,7 @@ export default function ConsultationRoom({ token }) {
 
     setError("");
     try {
+      discardRecordingWithoutProcessing();
       cleanupCallResources();
       await apiRequest(
         `/api/visits/${activeVisit._id}/consent/withdraw`,
@@ -375,7 +619,7 @@ export default function ConsultationRoom({ token }) {
         localStreamRef.current || (await navigator.mediaDevices.getUserMedia({ audio: true }));
       localStreamRef.current = localStream;
 
-      const audioCtx = new AudioContext();
+      const audioCtx = audioCtxRef.current || new AudioContext();
       if (audioCtx.state === "suspended") {
         await audioCtx.resume();
       }
@@ -397,12 +641,20 @@ export default function ConsultationRoom({ token }) {
 
       const recorder = new MediaRecorder(destination.stream);
       audioChunksRef.current = [];
+      discardOnStopRef.current = false;
 
       recorder.ondataavailable = (event) => {
-        if (event.data.size > 0) audioChunksRef.current.push(event.data);
+        if (event.data.size > 0 && !discardOnStopRef.current) {
+          audioChunksRef.current.push(event.data);
+        }
       };
 
       recorder.onstop = async () => {
+        if (discardOnStopRef.current) {
+          audioChunksRef.current = [];
+          discardOnStopRef.current = false;
+          return;
+        }
         const audioBlob = new Blob(audioChunksRef.current, { type: "audio/webm" });
         audioChunksRef.current = [];
         cleanupCallResources();
@@ -418,9 +670,11 @@ export default function ConsultationRoom({ token }) {
       recorder.start(500);
       setIsRecording(true);
       setRecordingSeconds(0);
+      if (timerRef.current) clearInterval(timerRef.current);
       timerRef.current = setInterval(() => {
         setRecordingSeconds((s) => s + 1);
       }, 1000);
+      setStatusMessage("Live voice call connected! Recording Doctor & Patient voices.");
     } catch (err) {
       setError("Microphone access denied or unavailable. You can upload an audio file instead.");
     }
@@ -428,6 +682,7 @@ export default function ConsultationRoom({ token }) {
 
   function stopLiveRecording() {
     if (mediaRecorderRef.current && isRecording) {
+      discardOnStopRef.current = false;
       mediaRecorderRef.current.stop();
       setIsRecording(false);
       if (timerRef.current) clearInterval(timerRef.current);
@@ -445,7 +700,7 @@ export default function ConsultationRoom({ token }) {
     if (!activeVisit) return;
     setProcessing(true);
     setError("");
-    setStatusMessage("Transcribing Provider & Patient voices and drafting SOAP note...");
+    setStatusMessage("Transcribing Doctor & Patient voices and drafting SOAP note...");
     try {
       const formData = new FormData();
       formData.append("audio", blob, filename);
@@ -493,9 +748,10 @@ export default function ConsultationRoom({ token }) {
         token
       );
       updateVisitInState(data.visit);
+      setHasUnsavedEdits(false);
       setStatusMessage(
         decision === "APPROVED"
-          ? "SOAP note signed, archived in database for provider, and summary sent to Patient Portal."
+          ? "SOAP note signed, archived in database for doctor, and summary sent to Patient Portal."
           : "Draft note rejected and flagged in audit log."
       );
     } catch (err) {
@@ -531,11 +787,27 @@ export default function ConsultationRoom({ token }) {
   }
 
   const consentGranted = activeVisit?.consentStatus === "GRANTED";
+  const isMidCallWithdrawn =
+    activeVisit?.status === "IN_CALL" && activeVisit?.consentStatus === "WITHDRAWN";
+  const showManualNoConsentFollowup =
+    Boolean(activeVisit) &&
+    !consentGranted &&
+    activeVisit.status !== "CALL_RINGING" &&
+    activeVisit.status !== "IN_CALL";
+  const isApprovedUnmodified = activeVisit?.status === "APPROVED" && !hasUnsavedEdits;
   const selectedPatientObj = patients.find((p) => p._id === selectedPatientId);
+  const selectedPatientNextConsultation = getLatestNextConsultation(
+    visits,
+    selectedPatientObj?._id
+  );
   const livePatientForVisit = activeVisit
     ? patients.find((p) => p._id === (activeVisit.patientId?._id || activeVisit.patientId)) ||
       activeVisit.patientId
     : null;
+  const activePatientNextConsultation = getLatestNextConsultation(
+    visits,
+    livePatientForVisit?._id
+  );
 
   const inlineVerifyMatches = activeVisit
     ? [
@@ -556,6 +828,8 @@ export default function ConsultationRoom({ token }) {
         ])
       )
     : [];
+
+  const liveCaptionsList = activeVisit?.liveCaptions || [];
 
   return (
     <div className="workspace-grid">
@@ -606,6 +880,21 @@ export default function ConsultationRoom({ token }) {
                     <strong>Message:</strong> &ldquo;{selectedPatientObj.availabilityNote}&rdquo;
                   </p>
                 )}
+                {selectedPatientNextConsultation && (
+                  <div
+                    style={{
+                      marginTop: "0.45rem",
+                      padding: "0.45rem 0.6rem",
+                      borderRadius: "5px",
+                      background: "#eff6ff",
+                      border: "1px solid #bfdbfe",
+                      color: "#1e3a8a",
+                    }}
+                  >
+                    <strong>Next Consultation:</strong>{" "}
+                    {selectedPatientNextConsultation.nextAppointment}
+                  </div>
+                )}
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
@@ -649,7 +938,11 @@ export default function ConsultationRoom({ token }) {
                   <div className="visit-item-top">
                     <strong>{v.patientId?.name || "Patient"}</strong>
                     <span className={`status-tag status-${v.status.toLowerCase()}`}>
-                      {v.status.replace(/_/g, " ")}
+                      {v.consentStatus === "WITHDRAWN" && v.status === "IN_CALL"
+                        ? "IN CALL (CONSENT WITHDRAWN)"
+                        : v.consentStatus !== "GRANTED" && (v.patientSummary || v.nextAppointment)
+                        ? "FOLLOW-UP SCHEDULED"
+                        : v.status.replace(/_/g, " ")}
                     </span>
                   </div>
                   <div className="visit-item-sub">
@@ -665,6 +958,33 @@ export default function ConsultationRoom({ token }) {
       <section className="main-panel">
         {error && <div className="alert alert-error">{error}</div>}
         {statusMessage && <div className="alert alert-info">{statusMessage}</div>}
+
+        {ongoingCallVisit && (
+          <div
+            className="alert alert-info"
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: "0.75rem",
+            }}
+          >
+            <span>
+              <strong>Active 1-on-1 Call Line:</strong>{" "}
+              {ongoingCallVisit.status === "CALL_RINGING" ? "Ringing" : "In call with"}{" "}
+              <strong>{ongoingCallVisit.patientId?.name || "Patient"}</strong>. Cut this call before placing another call.
+            </span>
+            {activeVisit?._id !== ongoingCallVisit._id && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => selectVisit(ongoingCallVisit)}
+              >
+                Switch to Active Call
+              </button>
+            )}
+          </div>
+        )}
 
         {!activeVisit ? (
           <div className="card empty-state">
@@ -689,7 +1009,7 @@ export default function ConsultationRoom({ token }) {
                     {activeVisit.callStartedAt && (
                       <>
                         {" "}
-                        • <strong>Call Started:</strong> {formatDateTime(activeVisit.callStartedAt)}
+- <strong>Call Started:</strong> {formatDateTime(activeVisit.callStartedAt)}
                       </>
                     )}
                   </p>
@@ -705,6 +1025,25 @@ export default function ConsultationRoom({ token }) {
                       )}
                     </div>
                   )}
+                  {activePatientNextConsultation && (
+                    <div
+                      style={{
+                        marginTop: "0.55rem",
+                        padding: "0.5rem 0.75rem",
+                        borderRadius: "6px",
+                        background: "#eff6ff",
+                        border: "1px solid #bfdbfe",
+                        color: "#1e3a8a",
+                        fontSize: "0.88rem",
+                      }}
+                    >
+                      <strong>Next Consultation Notification:</strong>{" "}
+                      {activePatientNextConsultation.nextAppointment}{" "}
+                      <span className="muted" style={{ fontSize: "0.8rem" }}>
+                        (from {activePatientNextConsultation.visitType})
+                      </span>
+                    </div>
+                  )}
                 </div>
                 <div className="consent-actions">
                   {livePatientForVisit && (
@@ -716,20 +1055,46 @@ export default function ConsultationRoom({ token }) {
                       Download Approved SOAP File
                     </button>
                   )}
-                  {!consentGranted ? (
+                  {isMidCallWithdrawn ? (
+                    <>
+                      <span className="pill pill-blue">
+                        Live Call Active — Consent Withdrawn (Waiting for Patient Re-Consent)
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={handleCutCallKeepConsent}
+                      >
+                        End Call
+                      </button>
+                    </>
+                  ) : !consentGranted ? (
                     <>
                       <button
                         type="button"
                         className="btn btn-primary"
+                        disabled={hasAnyActiveCall}
                         onClick={handleStartCall}
                       >
                         {activeVisit.status === "CALL_RINGING"
                           ? "Ringing Patient Portal..."
+                          : hasOtherActiveCall
+                          ? "Another Call Active"
                           : "Call Patient Portal (Live Voice)"}
                       </button>
+                      {(activeVisit.status === "CALL_RINGING" || activeVisit.status === "IN_CALL") && (
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          onClick={handleCutCallKeepConsent}
+                        >
+                          Cancel Ringing Call
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
+                        disabled={hasAnyActiveCall}
                         onClick={handleGrantConsent}
                       >
                         Override: In-Room Verbal Consent
@@ -756,9 +1121,10 @@ export default function ConsultationRoom({ token }) {
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
+                          disabled={hasAnyActiveCall}
                           onClick={handleStartCall}
                         >
-                          Call Again
+                          {hasOtherActiveCall ? "Another Call Active" : "Call Again"}
                         </button>
                       )}
                     </>
@@ -790,56 +1156,213 @@ export default function ConsultationRoom({ token }) {
             </div>
 
             <div className={`card ${!consentGranted ? "locked-panel" : ""}`}>
-              <h3>Two-Way Live Voice &amp; Ambient Capture (Zero Raw Audio Storage)</h3>
-              {!consentGranted ? (
+              <div className="header-split" style={{ marginBottom: "0.75rem" }}>
+                <h3 style={{ margin: 0 }}>
+                  Two-Way Live Voice &amp; Ambient Capture (Zero Raw Audio Storage)
+                </h3>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${showLiveSubtitles ? "btn-primary" : "btn-ghost"}`}
+                  onClick={() => setShowLiveSubtitles((prev) => !prev)}
+                >
+                  {showLiveSubtitles ? "Hide Live Subtitles" : "Show Live Subtitles"}
+                </button>
+              </div>
+
+              {isMidCallWithdrawn ? (
+                <div className="lock-banner">
+                  <strong>Recording Paused &amp; Prior Observations Purged:</strong> The patient withdrew consent mid-call, so all previous records were wiped. Your live voice call continues — if the patient clicks <strong>Re-Consent</strong> on their portal, recording will automatically resume fresh from that moment.
+                </div>
+              ) : !consentGranted ? (
                 <div className="lock-banner">
                   <strong>Capture Locked — Waiting for Patient Consent:</strong> Click{" "}
-                  <strong>Call Patient Portal (Live Voice)</strong> above so the patient can pick up and start the two-way call.
+                  <strong>Call Patient Portal (Live Voice)</strong> above so the patient can pick up and start the two-way call. If consent is not given by the end of the call, you can enter a manual follow-up date and short overview below.
                 </div>
               ) : (
-                <div className="capture-controls">
-                  {!isRecording ? (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={processing}
-                      onClick={startMixedCallRecording}
-                    >
-                      Start Live Call Capture (Both Voices)
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      onClick={stopLiveRecording}
-                    >
-                      Cut Call ({recordingSeconds}s) &amp; Generate SOAP + Patient Summary
-                    </button>
-                  )}
+                <>
+                  <div className="capture-controls">
+                    {!isRecording ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={processing || hasOtherActiveCall}
+                        onClick={startMixedCallRecording}
+                      >
+                        Start Live Call Capture (Both Voices)
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        onClick={stopLiveRecording}
+                      >
+                        Cut Call ({recordingSeconds}s) &amp; Generate SOAP + Patient Summary
+                      </button>
+                    )}
 
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="audio/*"
-                    style={{ display: "none" }}
-                    onChange={handleFileUpload}
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    disabled={processing || isRecording}
-                    onClick={() => fileInputRef.current?.click()}
-                  >
-                    Upload Consultation Audio (.mp3/.wav)
-                  </button>
-                </div>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="audio/*"
+                      style={{ display: "none" }}
+                      onChange={handleFileUpload}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      disabled={processing || isRecording}
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      Upload Consultation Audio (.mp3/.wav)
+                    </button>
+                  </div>
+
+                  {showLiveSubtitles && activeVisit.status === "IN_CALL" && (
+                    <div
+                      style={{
+                        marginTop: "0.9rem",
+                        padding: "0.75rem 0.9rem",
+                        borderRadius: "8px",
+                        background: "#0f172a",
+                        color: "#f8fafc",
+                        border: "1px solid #334155",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          marginBottom: "0.45rem",
+                          fontSize: "0.8rem",
+                          color: "#94a3b8",
+                        }}
+                      >
+                        <span>
+                          <strong style={{ color: "#38bdf8" }}>LIVE SUBTITLES (ENGLISH)</strong> — Doctor &amp; Patient
+                        </span>
+                        {!speechSupported && (
+                          <span style={{ color: "#fbbf24" }}>
+                            Browser speech recognition unavailable; showing patient captions only
+                          </span>
+                        )}
+                      </div>
+
+                      <div
+                        style={{
+                          maxHeight: "150px",
+                          overflowY: "auto",
+                          display: "grid",
+                          gap: "0.35rem",
+                          fontSize: "0.92rem",
+                          lineHeight: 1.45,
+                        }}
+                      >
+                        {liveCaptionsList.length === 0 && !interimSubtitle ? (
+                          <div style={{ color: "#94a3b8", fontStyle: "italic" }}>
+                            Listening for speech... Start speaking to see live English subtitles here.
+                          </div>
+                        ) : (
+                          liveCaptionsList.map((cap, idx) => (
+                            <div key={cap.id || idx}>
+                              <strong
+                                style={{
+                                  color: cap.speaker === "Doctor" ? "#38bdf8" : "#4ade80",
+                                }}
+                              >
+                                {cap.speaker}:
+                              </strong>{" "}
+                              <span>{cap.text}</span>
+                              {cap.timestamp && (
+                                <span
+                                  style={{
+                                    marginLeft: "0.45rem",
+                                    fontSize: "0.72rem",
+                                    color: "#64748b",
+                                  }}
+                                >
+                                  {formatShortTime(cap.timestamp)}
+                                </span>
+                              )}
+                            </div>
+                          ))
+                        )}
+                        {interimSubtitle && (
+                          <div style={{ color: "#cbd5e1", fontStyle: "italic" }}>
+                            <strong style={{ color: "#38bdf8" }}>Doctor (speaking...):</strong>{" "}
+                            {interimSubtitle}
+                          </div>
+                        )}
+                        <div ref={captionsEndRef} />
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
               {processing && (
                 <p className="processing-text">
-                  Processing audio in RAM — generating Provider &amp; Patient transcript, SOAP draft, and patient summary...
+                  Processing audio in RAM — generating Doctor &amp; Patient transcript, SOAP draft, and patient summary...
                 </p>
               )}
             </div>
+
+            {showManualNoConsentFollowup && (
+              <div className="card">
+                <div className="header-split">
+                  <div>
+                    <h3 style={{ margin: 0 }}>
+                      Manual Post-Call Follow-Up (No Recording Consent)
+                    </h3>
+                    <span className="muted" style={{ fontSize: "0.85rem" }}>
+                      Because recording consent was not active at the end of the call, no transcript or SOAP note was generated. You may still share the next consultation date and a brief overview with the patient.
+                    </span>
+                  </div>
+                  <span className="pill pill-blue">Zero Audio / No SOAP Recorded</span>
+                </div>
+
+                <form onSubmit={handleSaveManualFollowup} className="form-stack" style={{ marginTop: "1rem" }}>
+                  <label>
+                    Next Consultation Date / Follow-Up
+                    <input
+                      type="text"
+                      placeholder="e.g., 15 Dec 2026 at 10:30 AM"
+                      value={manualFollowupForm.nextConsultationDate}
+                      onChange={(e) =>
+                        setManualFollowupForm((prev) => ({
+                          ...prev,
+                          nextConsultationDate: e.target.value,
+                        }))
+                      }
+                    />
+                  </label>
+                  <label>
+                    Small Overview (Plain Language for Patient)
+                    <textarea
+                      rows={3}
+                      placeholder="Enter a short, non-recorded overview and next steps for the patient..."
+                      value={manualFollowupForm.overview}
+                      onChange={(e) =>
+                        setManualFollowupForm((prev) => ({
+                          ...prev,
+                          overview: e.target.value,
+                        }))
+                      }
+                    />
+                  </label>
+                  <div>
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={savingManualFollowup}
+                    >
+                      {savingManualFollowup
+                        ? "Saving..."
+                        : "Save & Send Follow-Up to Patient Portal"}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
 
             {activeVisit.transcript && (
               <div className="card">
@@ -936,7 +1459,7 @@ export default function ConsultationRoom({ token }) {
                     <textarea
                       rows={4}
                       value={soapForm.subjective}
-                      onChange={(e) => setSoapForm({ ...soapForm, subjective: e.target.value })}
+                      onChange={(e) => handleSoapFieldChange("subjective", e.target.value)}
                     />
                   </label>
                   <label>
@@ -944,7 +1467,7 @@ export default function ConsultationRoom({ token }) {
                     <textarea
                       rows={4}
                       value={soapForm.objective}
-                      onChange={(e) => setSoapForm({ ...soapForm, objective: e.target.value })}
+                      onChange={(e) => handleSoapFieldChange("objective", e.target.value)}
                     />
                   </label>
                   <label>
@@ -952,7 +1475,7 @@ export default function ConsultationRoom({ token }) {
                     <textarea
                       rows={4}
                       value={soapForm.assessment}
-                      onChange={(e) => setSoapForm({ ...soapForm, assessment: e.target.value })}
+                      onChange={(e) => handleSoapFieldChange("assessment", e.target.value)}
                     />
                   </label>
                   <label>
@@ -960,7 +1483,7 @@ export default function ConsultationRoom({ token }) {
                     <textarea
                       rows={4}
                       value={soapForm.plan}
-                      onChange={(e) => setSoapForm({ ...soapForm, plan: e.target.value })}
+                      onChange={(e) => handleSoapFieldChange("plan", e.target.value)}
                     />
                   </label>
                 </div>
@@ -971,9 +1494,7 @@ export default function ConsultationRoom({ token }) {
                     <textarea
                       rows={3}
                       value={soapForm.patientSummary}
-                      onChange={(e) =>
-                        setSoapForm({ ...soapForm, patientSummary: e.target.value })
-                      }
+                      onChange={(e) => handleSoapFieldChange("patientSummary", e.target.value)}
                     />
                   </label>
                   <label>
@@ -981,9 +1502,7 @@ export default function ConsultationRoom({ token }) {
                     <input
                       type="text"
                       value={soapForm.nextAppointment}
-                      onChange={(e) =>
-                        setSoapForm({ ...soapForm, nextAppointment: e.target.value })
-                      }
+                      onChange={(e) => handleSoapFieldChange("nextAppointment", e.target.value)}
                     />
                   </label>
                 </div>
@@ -992,17 +1511,20 @@ export default function ConsultationRoom({ token }) {
                   <button
                     type="button"
                     className="btn btn-success"
+                    disabled={isApprovedUnmodified}
                     onClick={() => handleReviewDecision("APPROVED")}
                   >
-                    Approve &amp; Sign Note
+                    {isApprovedUnmodified ? "Approved" : "Approve & Sign Note"}
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-danger"
-                    onClick={() => handleReviewDecision("REJECTED")}
-                  >
-                    Reject Draft Note
-                  </button>
+                  {activeVisit.status !== "APPROVED" && (
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      onClick={() => handleReviewDecision("REJECTED")}
+                    >
+                      Reject Draft Note
+                    </button>
+                  )}
                 </div>
               </div>
             )}

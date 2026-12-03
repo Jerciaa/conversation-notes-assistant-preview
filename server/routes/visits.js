@@ -186,6 +186,44 @@ router.post("/", async (req, res) => {
 
 router.post("/:id/call/start", async (req, res) => {
   try {
+    const targetVisit = await Visit.findOne({
+      _id: req.params.id,
+      providerId: req.providerId,
+    }).populate("patientId", "-passwordHash");
+
+    if (!targetVisit) {
+      return res.status(404).json({ error: "Visit not found" });
+    }
+
+    if (targetVisit.status === "CALL_RINGING" || targetVisit.status === "IN_CALL") {
+      return res.status(409).json({
+        error: "A call is already active or ringing for this patient. Cut the current call before starting another.",
+      });
+    }
+
+    const doctorBusyVisit = await Visit.findOne({
+      providerId: req.providerId,
+      status: { $in: ["CALL_RINGING", "IN_CALL"] },
+    }).populate("patientId", "name patientCode");
+
+    if (doctorBusyVisit) {
+      const busyName = doctorBusyVisit.patientId?.name || "another patient";
+      return res.status(409).json({
+        error: `You already have an active call with ${busyName}. End that call before calling another patient.`,
+      });
+    }
+
+    const patientBusyVisit = await Visit.findOne({
+      patientId: targetVisit.patientId._id,
+      status: { $in: ["CALL_RINGING", "IN_CALL"] },
+    });
+
+    if (patientBusyVisit) {
+      return res.status(409).json({
+        error: "This patient is currently in another active call. Please try again after their current call ends.",
+      });
+    }
+
     const { offer } = req.body;
     const visit = await Visit.findOneAndUpdate(
       { _id: req.params.id, providerId: req.providerId },
@@ -196,13 +234,10 @@ router.post("/:id/call/start", async (req, res) => {
         webrtcAnswer: null,
         providerIceCandidates: [],
         patientIceCandidates: [],
+        liveCaptions: [],
       },
       { new: true }
     ).populate("patientId", "-passwordHash");
-
-    if (!visit) {
-      return res.status(404).json({ error: "Visit not found" });
-    }
 
     const patientLabel = `${visit.patientId.name} (${visit.patientId.patientCode})`;
     await AuditLog.create({
@@ -210,7 +245,7 @@ router.post("/:id/call/start", async (req, res) => {
       visitId: visit._id.toString(),
       patientName: patientLabel,
       action: "CALL_INITIATED",
-      details: `Provider initiated live voice call to ${patientLabel}`,
+      details: `Doctor initiated live voice call to ${patientLabel}`,
     });
 
     res.json({ visit });
@@ -242,23 +277,78 @@ router.post("/:id/call/ice", async (req, res) => {
   }
 });
 
-router.post("/:id/call/hangup", async (req, res) => {
+router.post("/:id/captions", async (req, res) => {
   try {
-    const visit = await Visit.findOneAndUpdate(
-      { _id: req.params.id, providerId: req.providerId },
-      {
-        status: "READY_TO_RECORD",
-        webrtcOffer: null,
-        webrtcAnswer: null,
-        providerIceCandidates: [],
-        patientIceCandidates: [],
-      },
-      { new: true }
-    ).populate("patientId", "-passwordHash");
+    const text = (req.body.text || "").trim();
+    if (!text) {
+      return res.json({ ok: true });
+    }
+
+    const visit = await Visit.findOne({
+      _id: req.params.id,
+      providerId: req.providerId,
+    });
 
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
     }
+
+    if (visit.consentStatus !== "GRANTED" || visit.status !== "IN_CALL") {
+      return res.json({ ok: false, skipped: true });
+    }
+
+    const entry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      speaker: "Doctor",
+      text,
+      timestamp: new Date().toISOString(),
+    };
+
+    const updated = await Visit.findOneAndUpdate(
+      { _id: visit._id, providerId: req.providerId },
+      {
+        $push: {
+          liveCaptions: {
+            $each: [entry],
+            $slice: -30,
+          },
+        },
+      },
+      { new: true }
+    );
+
+    res.json({ ok: true, liveCaptions: updated.liveCaptions || [] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post("/:id/call/hangup", async (req, res) => {
+  try {
+    const existing = await Visit.findOne({
+      _id: req.params.id,
+      providerId: req.providerId,
+    });
+
+    if (!existing) {
+      return res.status(404).json({ error: "Visit not found" });
+    }
+
+    const nextStatus =
+      existing.consentStatus === "GRANTED" ? "READY_TO_RECORD" : "CONSENT_REQUIRED";
+
+    const visit = await Visit.findOneAndUpdate(
+      { _id: req.params.id, providerId: req.providerId },
+      {
+        status: nextStatus,
+        webrtcOffer: null,
+        webrtcAnswer: null,
+        providerIceCandidates: [],
+        patientIceCandidates: [],
+        liveCaptions: [],
+      },
+      { new: true }
+    ).populate("patientId", "-passwordHash");
 
     res.json({ visit });
   } catch (err) {
@@ -275,6 +365,7 @@ router.post("/:id/call/end", async (req, res) => {
         webrtcAnswer: null,
         providerIceCandidates: [],
         patientIceCandidates: [],
+        liveCaptions: [],
       },
       { new: true }
     ).populate("patientId", "-passwordHash");
@@ -289,14 +380,77 @@ router.post("/:id/call/end", async (req, res) => {
   }
 });
 
+router.post("/:id/manual-followup", async (req, res) => {
+  try {
+    const { patientSummary, nextAppointment } = req.body;
+    const summaryText = (patientSummary || "").trim();
+    const nextApptText = (nextAppointment || "").trim();
+
+    if (!summaryText && !nextApptText) {
+      return res.status(400).json({
+        error: "Please enter a next consultation date or a short overview.",
+      });
+    }
+
+    const visit = await Visit.findOneAndUpdate(
+      { _id: req.params.id, providerId: req.providerId },
+      {
+        transcript: "",
+        soapDraft: {},
+        soapFinal: {},
+        liveCaptions: [],
+        patientSummary: summaryText,
+        nextAppointment: nextApptText,
+        status: "CONSENT_REQUIRED",
+        webrtcOffer: null,
+        webrtcAnswer: null,
+        providerIceCandidates: [],
+        patientIceCandidates: [],
+      },
+      { new: true }
+    ).populate("patientId", "-passwordHash");
+
+    if (!visit) {
+      return res.status(404).json({ error: "Visit not found" });
+    }
+
+    const patientLabel = `${visit.patientId.name} (${visit.patientId.patientCode})`;
+    await AuditLog.create({
+      providerId: req.providerId,
+      visitId: visit._id.toString(),
+      patientName: patientLabel,
+      action: "MANUAL_FOLLOWUP_SAVED",
+      details: `Doctor saved manual overview and next consultation date without audio recording for ${patientLabel}`,
+    });
+
+    res.json({ visit });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.post("/:id/consent/grant", async (req, res) => {
   try {
+    const doctorBusyVisit = await Visit.findOne({
+      providerId: req.providerId,
+      _id: { $ne: req.params.id },
+      status: { $in: ["CALL_RINGING", "IN_CALL"] },
+    }).populate("patientId", "name");
+
+    if (doctorBusyVisit) {
+      const busyName = doctorBusyVisit.patientId?.name || "another patient";
+      return res.status(409).json({
+        error: `You already have an active call with ${busyName}. End that call first.`,
+      });
+    }
+
     const visit = await Visit.findOneAndUpdate(
       { _id: req.params.id, providerId: req.providerId },
       {
         consentStatus: "GRANTED",
         consentGrantedAt: new Date(),
         status: "IN_CALL",
+        liveCaptions: [],
       },
       { new: true }
     ).populate("patientId", "-passwordHash");
@@ -386,7 +540,8 @@ router.post("/:id/process-audio", upload.single("audio"), async (req, res) => {
     }
 
     transcript = transcript
-      .replace(/\bSpeaker\s*0\b/gi, "Provider")
+      .replace(/\bSpeaker\s*0\b/gi, "Doctor")
+      .replace(/\bProvider\s*:/gi, "Doctor:")
       .replace(/\bSpeaker\s*1\b/gi, "Patient")
       .replace(/\bSpeaker\s*2\b/gi, "Patient");
 
@@ -410,6 +565,7 @@ router.post("/:id/process-audio", upload.single("audio"), async (req, res) => {
     visit.webrtcAnswer = null;
     visit.providerIceCandidates = [];
     visit.patientIceCandidates = [];
+    visit.liveCaptions = [];
     await visit.save();
 
     const patientLabel = `${visit.patientId.name} (${visit.patientId.patientCode})`;
@@ -472,8 +628,8 @@ async function handleReview(req, res) {
       patientName: patientLabel,
       action: isApproved ? "SOAP_APPROVED" : "SOAP_EDITED",
       details: isApproved
-        ? `Provider approved SOAP note for ${patientLabel}`
-        : `Provider edited SOAP draft for ${patientLabel}`,
+        ? `Doctor approved SOAP note for ${patientLabel}`
+        : `Doctor edited SOAP draft for ${patientLabel}`,
     });
 
     res.json({ visit });

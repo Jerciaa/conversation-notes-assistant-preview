@@ -55,13 +55,17 @@ const visitSchema = new mongoose.Schema(
       type: [mongoose.Schema.Types.Mixed],
       default: [],
     },
+    liveCaptions: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: [],
+    },
     transcript: {
       type: String,
       default: "",
     },
     speakerMapping: {
       type: mongoose.Schema.Types.Mixed,
-      default: { Speaker1: "Provider", Speaker2: "Patient" },
+      default: { Speaker1: "Doctor", Speaker2: "Patient" },
     },
     soapDraft: {
       type: mongoose.Schema.Types.Mixed,
