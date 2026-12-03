@@ -31,10 +31,25 @@ app.use("/api/admin", adminRoutes);
 app.use("/api/patient-portal", patientPortalRoutes);
 
 const clientDistPath = path.resolve(__dirname, "../client/dist");
-if (fs.existsSync(clientDistPath)) {
+const clientIndexPath = path.join(clientDistPath, "index.html");
+
+console.log(
+  "Client build check:",
+  clientIndexPath,
+  "exists:",
+  fs.existsSync(clientIndexPath)
+);
+
+if (fs.existsSync(clientIndexPath)) {
   app.use(express.static(clientDistPath));
-  app.get("/{*splat}", (req, res) => {
-    res.sendFile(path.join(clientDistPath, "index.html"));
+  app.get("*", (req, res) => {
+    res.sendFile(clientIndexPath);
+  });
+} else {
+  app.get("/", (req, res) => {
+    res
+      .status(500)
+      .send(`Frontend build missing at ${clientIndexPath}. Ensure Render Build Command runs: npm run build`);
   });
 }
 
